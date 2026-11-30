@@ -58,6 +58,12 @@
       </Component>
     </Feature>
 
+    <!-- The in-app updater passes RELAUNCH=1 so Notepad starts again after the update -->
+    <CustomAction Id="Relaunch" FileRef="NotepadExe" ExeCommand="" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="Relaunch" After="InstallFinalize" Condition="RELAUNCH = 1 AND NOT REMOVE" />
+    </InstallExecuteSequence>
+
     <Property Id="TXT_PROGID">
       <RegistrySearch Root="HKCU" Key="Software\Classes\.txt" Type="raw" />
     </Property>

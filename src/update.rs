@@ -1,10 +1,10 @@
 //! Update check: compares the latest GitHub release with this version and installs its MSI.
-//! Uses curl.exe, which ships with Windows 10 (1803+), so no HTTP library is needed.
 
 use eframe::egui;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use ureq::ResponseExt;
 
 const REPO: &str = "https://github.com/thomas3577/notepad";
 
@@ -67,30 +67,14 @@ impl Updater {
     }
 }
 
-/// Programs from System32 by full path, run from System32: never from the exe's or the
-/// working directory (which may be Downloads).
-fn system(name: &str) -> Command {
-    let dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32");
-    let mut c = Command::new(dir.join(name));
-    c.current_dir(dir);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
-    c
-}
-
 /// Version of the latest release: /releases/latest redirects to /releases/tag/v1.2.3.
 fn latest() -> Option<String> {
-    let out = system("curl.exe")
-        .args(["-sfLI", "-w", "%{url_effective}", &format!("{REPO}/releases/latest")])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let stdout = String::from_utf8(out.stdout).ok()?;
-    tag_version(stdout.rsplit('\n').next()?)
+    let response = ureq::head(format!("{REPO}/releases/latest")).call().ok()?;
+    tag_version(&response.get_uri().to_string())
 }
 
 fn msi_exists(version: &str) -> bool {
-    system("curl.exe").args(["-sfLI", "-o", "NUL", &msi_url(version)]).status().is_ok_and(|s| s.success())
+    ureq::head(msi_url(version)).call().is_ok()
 }
 
 /// Asset name as built by .github/workflows/release.yml.
@@ -107,22 +91,27 @@ fn newer(latest: &str, current: &str) -> bool {
     parse(latest) > parse(current)
 }
 
+/// Downloads the MSI and starts it; RELAUNCH=1 makes the installer start Notepad when done.
 fn run_installer(version: &str) -> Result<(), String> {
-    let dir = std::env::temp_dir();
-    let msi = dir.join(format!("notepad-{version}-x64.msi"));
+    let msi = std::env::temp_dir().join(format!("notepad-{version}-x64.msi"));
     let url = msi_url(version);
-    let downloaded = system("curl.exe").args(["-sfL", "-o"]).arg(&msi).arg(&url).status().is_ok_and(|s| s.success());
-    if !downloaded {
-        return Err(format!("Download failed: {url}"));
-    }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    // a batch file waits for msiexec (a GUI program), then starts the new version;
-    // % would be expanded in a batch file
-    let q = |p: &std::path::Path| p.display().to_string().replace('%', "%%");
-    let script = dir.join("notepad-update.cmd");
-    std::fs::write(&script, format!("msiexec /i \"{}\" /passive\r\nstart \"\" \"{}\"\r\n", q(&msi), q(&exe)))
+    download(&url, &msi).map_err(|e| format!("Download failed: {url}: {e}"))?;
+    // msiexec from System32, never from the working directory (which may be Downloads)
+    let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32");
+    Command::new(system32.join("msiexec.exe"))
+        .current_dir(&system32)
+        .arg("/i")
+        .arg(&msi)
+        .args(["/passive", "RELAUNCH=1"])
+        .spawn()
         .map_err(|e| e.to_string())?;
-    system("cmd.exe").arg("/c").arg(&script).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn download(url: &str, path: &std::path::Path) -> Result<(), String> {
+    let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    std::io::copy(&mut response.body_mut().as_reader(), &mut file).map_err(|e| e.to_string())?;
     Ok(())
 }
 
