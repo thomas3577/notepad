@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/thomas3577/notepad"
 
 [dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "system_fonts"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "system_fonts"] }
 interprocess = "2.4.10"
 raw-window-handle = "0.6.2"
 rfd = "0.18.0"
