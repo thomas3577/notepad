@@ -1,6 +1,7 @@
 //! One open document (one tab): text, file, encoding, line endings, load and save.
 
 use crate::dialogs::{Parent, ask, error, file_dialog, warn};
+use crate::editor::Editor;
 use crate::encoding::Enc;
 use crate::files::write_atomic;
 use eframe::egui;
@@ -8,27 +9,24 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// egui keeps far more memory per character than the file needs (layout data for every glyph).
-/// Measured: a 5.6 MB file needs about 1.3 GB.
-const MEMORY_PER_TEXT_BYTE: u64 = 240;
-/// Ask before opening files whose estimated memory use exceeds this.
-const LARGE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Memory per byte of file: the text, its line index and, while loading, the file and a copy.
+/// Measured: a 5.6 MB file needs about 19 MB.
+const MEMORY_PER_TEXT_BYTE: u64 = 4;
+/// Ask before opening files larger than this.
+const LARGE_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
 /// Line ending for new documents: CRLF on Windows, like Windows Notepad.
 const NEW_DOC_CRLF: bool = cfg!(windows);
 
 pub struct Doc {
-    /// Unique per tab; keys egui's editor state (undo, cursor) and scroll position.
+    /// Unique per tab; keys the editor's focus and scroll position.
     pub id: u64,
-    pub text: String,
+    /// The text, with cursor and undo history.
+    pub ed: Editor,
     pub path: Option<PathBuf>,
     pub dirty: bool,
     pub enc: Enc,
     pub crlf: bool,
-    /// Needs a fresh egui editor state (undo history sized for this text, scroll to top).
-    pub reset_editor: bool,
-    /// Char index to scroll into view on the next frame (find).
-    pub scroll_to: Option<usize>,
     /// File's modification time when loaded or saved, to notice changes by other programs.
     pub mtime: Option<SystemTime>,
 }
@@ -43,13 +41,11 @@ impl Doc {
     pub fn new(id: u64, path: Option<PathBuf>) -> Self {
         Doc {
             id,
-            text: String::new(),
+            ed: Editor::default(),
             path,
             dirty: false,
             enc: Enc::default(),
             crlf: NEW_DOC_CRLF,
-            reset_editor: true,
-            scroll_to: None,
             mtime: None,
         }
     }
@@ -95,7 +91,7 @@ impl Doc {
         // no line break at all: use the platform default, so the first Enter matches it
         let crlf = if text.contains('\n') { text.contains("\r\n") } else { NEW_DOC_CRLF };
         let text = if crlf { text.replace("\r\n", "\n") } else { text };
-        Some(Doc { text, enc, crlf, mtime: meta.modified().ok(), ..Doc::new(id, Some(path)) })
+        Some(Doc { ed: Editor::new(text), enc, crlf, mtime: meta.modified().ok(), ..Doc::new(id, Some(path)) })
     }
 
     /// true if the file was written.
@@ -120,7 +116,7 @@ impl Doc {
                 }
             }
         };
-        let text: Cow<str> = if self.crlf { self.text.replace('\n', "\r\n").into() } else { (&self.text).into() };
+        let text: Cow<str> = if self.crlf { self.ed.text().replace('\n', "\r\n").into() } else { self.ed.text().into() };
         let (bytes, enc) = match self.enc.encode(&text) {
             Some(b) => (b, self.enc),
             None if ask(p, &format!(
@@ -153,7 +149,7 @@ impl Doc {
 
     /// Untitled, empty and unchanged: opening a file may reuse this tab.
     pub fn is_blank(&self) -> bool {
-        self.path.is_none() && !self.dirty && self.text.is_empty()
+        self.path.is_none() && !self.dirty && self.ed.text().is_empty()
     }
 
     pub fn editor_id(&self) -> egui::Id {

@@ -1772,7 +1772,7 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "notepad"
-version = "0.9.11"
+version = "0.9.12"
 dependencies = [
  "eframe",
  "interprocess",

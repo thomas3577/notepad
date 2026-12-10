@@ -5,15 +5,12 @@ use crate::dialogs::{Parent, ask, ask_yes_no_cancel, error, file_dialog};
 use crate::doc::{self, Doc};
 use crate::encoding::Enc;
 use crate::session::{self, SavedTab, Session};
-use crate::text::{char_to_byte, find, line_col, line_start, replace_all};
+use crate::editor::Editor;
+use crate::text::{find, replace_all};
 use crate::update::{Status, Updater};
 use eframe::egui;
-use egui::text::{CCursor, CCursorRange};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-
-/// Upper bound for egui's undo history, which stores a full copy of the text per step.
-const UNDO_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Notepad {
@@ -42,9 +39,9 @@ pub struct Notepad {
     restore: Option<Session>,
     /// File lists handed over by later starts of Notepad (single instance).
     incoming: Option<Receiver<Vec<PathBuf>>>,
-    /// Last written session, to skip writing an unchanged one.
-    last_session: String,
-    session_error_shown: bool,
+    /// Last session handed to the writer, to skip writing an unchanged one.
+    last_session: Option<Session>,
+    session_writer: Option<session::Writer>,
     updater: Option<Updater>,
     /// Window had focus last frame; regaining it checks for files changed by other programs.
     was_focused: bool,
@@ -55,14 +52,12 @@ pub struct Notepad {
     theme: egui::ThemePreference,
     /// Whether the title bar was last made dark.
     dark_title_bar: Option<bool>,
-    /// Selection kept while the right mouse button is down on it (egui would collapse it).
-    right_click_sel: Option<CCursorRange>,
-    /// Editor selection as of the last frame it had focus. egui collapses the selection in
-    /// every frame the editor is unfocused, e.g. when a context menu item is clicked.
-    editor_sel: Option<CCursorRange>,
 }
 
 const MAX_RECENT: usize = 10;
+
+/// How often the session is saved; cheap: an unchanged one is not written.
+const SESSION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn menu_id() -> egui::Id {
     egui::Id::unique("menu")
@@ -101,7 +96,7 @@ impl Notepad {
                     path: d.path.clone(),
                     enc: d.enc,
                     crlf: d.crlf,
-                    text: (d.dirty || d.path.is_none()).then(|| d.text.clone()),
+                    text: (d.dirty || d.path.is_none()).then(|| d.ed.text().to_owned()),
                 })
                 .collect(),
             active: self.docs[..self.active].iter().filter(keep).count(),
@@ -121,7 +116,7 @@ impl Notepad {
                 (Some(text), path) => {
                     // ponytail: changes to the file while Notepad was closed go unnoticed (store mtime if that matters)
                     let mtime = path.as_deref().and_then(doc::mtime);
-                    Some(Doc { text, enc: tab.enc, crlf: tab.crlf, dirty: true, mtime, ..Doc::new(id, path) })
+                    Some(Doc { ed: Editor::new(text), enc: tab.enc, crlf: tab.crlf, dirty: true, mtime, ..Doc::new(id, path) })
                 }
                 // unchanged file: read it again (it may have changed); skip it if it is gone
                 (None, Some(path)) if path.exists() => Doc::load(id, path, p),
@@ -237,7 +232,7 @@ impl Notepad {
 
     /// Asks to save a changed tab first; the last tab is replaced by an empty one.
     /// false if the user cancelled.
-    fn close_tab(&mut self, i: usize, ctx: &egui::Context, p: Parent) -> bool {
+    fn close_tab(&mut self, i: usize, p: Parent) -> bool {
         let d = &mut self.docs[i];
         if d.dirty {
             match ask_yes_no_cancel(p, &format!("Save changes to {}?", d.name())) {
@@ -246,9 +241,7 @@ impl Notepad {
                 _ => return false,
             }
         }
-        // drop egui's state for this editor (its undo history holds copies of the text)
-        let id = self.docs.remove(i).editor_id();
-        ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+        self.docs.remove(i);
         if self.docs.is_empty() {
             self.new_tab();
         } else if self.active > i || self.active == self.docs.len() {
@@ -258,21 +251,22 @@ impl Notepad {
     }
 
     /// Closes all tabs but `keep`; stops when the user cancels.
-    fn close_other_tabs(&mut self, keep: usize, ctx: &egui::Context, p: Parent) {
+    fn close_other_tabs(&mut self, keep: usize, p: Parent) {
         let keep_id = self.docs[keep].id;
         let others: Vec<u64> = self.docs.iter().map(|d| d.id).filter(|&id| id != keep_id).collect();
         for id in others {
             let i = self.docs.iter().position(|d| d.id == id).expect("still open");
-            if !self.close_tab(i, ctx, p) {
+            if !self.close_tab(i, p) {
                 break;
             }
         }
         self.active = self.docs.iter().position(|d| d.id == keep_id).expect("never closed");
     }
 
-    fn go_to_line(&mut self, ctx: &egui::Context, line: usize) {
-        let a = line_start(&self.doc().text, line);
-        self.select(ctx, a, a);
+    fn go_to_line(&mut self, line: usize) {
+        let ed = &mut self.doc_mut().ed;
+        let a = ed.line_start(line);
+        ed.select(a, a);
         self.focused_doc = None; // focus the editor again
     }
 
@@ -281,60 +275,45 @@ impl Notepad {
         self.active = (self.active as isize + step).rem_euclid(n) as usize;
     }
 
-    fn selection(&self, ctx: &egui::Context) -> Option<(usize, usize)> {
-        let r = egui::TextEdit::load_state(ctx, self.doc().editor_id())?.cursor.char_range()?;
-        let (a, b) = (r.primary.index, r.secondary.index);
-        Some((a.min(b).into(), a.max(b).into()))
-    }
-
-    /// Select a range without moving keyboard focus (the find bar keeps it, so a second
-    /// Enter searches again instead of overwriting the match).
-    fn select(&mut self, ctx: &egui::Context, a: usize, b: usize) {
-        let id = self.doc().editor_id();
-        let mut s = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        s.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
-        s.store(ctx, id);
-        self.doc_mut().scroll_to = Some(a);
-    }
-
-    fn find_next(&mut self, ctx: &egui::Context) {
+    /// Selects the next match; the find bar keeps the keyboard focus, so a second Enter
+    /// searches again instead of overwriting the match.
+    fn find_next(&mut self) {
         if self.needle.is_empty() {
             (self.find_open, self.find_focus) = (true, true);
             return;
         }
-        let from = self.selection(ctx).map_or(0, |(_, b)| b);
-        let hit = find(&self.doc().text, &self.needle, from, self.match_case);
+        let ed = &self.doc().ed;
+        let hit = find(ed.text(), &self.needle, ed.selection().end, self.match_case);
         self.not_found = hit.is_none();
         if let Some((a, b)) = hit {
-            self.select(ctx, a, b);
+            self.doc_mut().ed.select(a, b);
         }
     }
 
-    fn replace(&mut self, ctx: &egui::Context) {
-        if let Some((a, b)) = self.selection(ctx) {
-            let (needle, replacement, match_case) = (self.needle.clone(), self.replacement.clone(), self.match_case);
-            let d = self.doc_mut();
-            let (ba, bb) = (char_to_byte(&d.text, a), char_to_byte(&d.text, b));
-            if a != b && find(&d.text[ba..bb], &needle, 0, match_case) == Some((0, b - a)) {
-                d.text.replace_range(ba..bb, &replacement);
-                d.dirty = true;
-                let end = a + replacement.chars().count();
-                self.select(ctx, end, end);
-            }
+    fn replace(&mut self) {
+        let (needle, match_case) = (&self.needle, self.match_case);
+        let d = &mut self.docs[self.active];
+        let sel = d.ed.selection();
+        if !sel.is_empty() && find(&d.ed.text()[sel.clone()], needle, 0, match_case) == Some((0, sel.len())) {
+            d.ed.replace_selection(&self.replacement);
+            d.dirty = true;
         }
-        self.find_next(ctx);
+        self.find_next();
     }
 
     fn replace_all(&mut self) {
         let d = &mut self.docs[self.active];
-        match replace_all(&d.text, &self.needle, &self.replacement, self.match_case) {
-            Some(t) => (d.text, d.dirty, self.not_found) = (t, true, false),
+        match replace_all(d.ed.text(), &self.needle, &self.replacement, self.match_case) {
+            Some(t) => {
+                d.ed.replace_all(&t);
+                (d.dirty, self.not_found) = (true, false);
+            }
             None => self.not_found = true,
         }
     }
 
     /// File/Edit/View/Encoding menus of the ☰ popup.
-    fn menus(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: Parent) {
+    fn menus(&mut self, ui: &mut egui::Ui, p: Parent) {
         ui.menu_button("File", |ui| {
             menu_padding(ui);
             if ui.button("New Tab (Ctrl+N)").clicked() { self.new_tab(); }
@@ -371,14 +350,14 @@ impl Notepad {
                 }
             });
             ui.separator();
-            if ui.button("Close Tab (Ctrl+W)").clicked() { self.close_tab(self.active, ctx, p); }
+            if ui.button("Close Tab (Ctrl+W)").clicked() { self.close_tab(self.active, p); }
         });
         ui.menu_button("Edit", |ui| {
             menu_padding(ui);
             if ui.button("Find/Replace (Ctrl+F)").clicked() {
                 (self.find_open, self.find_focus) = (true, true);
             }
-            if ui.button("Find Next (F3)").clicked() { self.find_next(ctx); }
+            if ui.button("Find Next (F3)").clicked() { self.find_next(); }
             if ui.button("Go to Line… (Ctrl+G)").clicked() { self.goto = Some(String::new()); }
         });
         ui.menu_button("View", |ui| {
@@ -473,12 +452,12 @@ impl Notepad {
             let resp = resp.on_hover_text(if update_pending { "Menu (Alt): update available" } else { "Menu (Alt)" });
             egui::Popup::menu(&resp).show(|ui| {
                 menu_padding(ui);
-                self.menus(ui, ctx, p);
+                self.menus(ui, p);
             });
 
             // keep some free caption to grab the window by, however many tabs are open
             let tabs_width = buttons[0].left() - ui.cursor().left() - 48.0;
-            let tabs = self.tab_bar(ui, ctx, p, H, tabs_width.max(0.0));
+            let tabs = self.tab_bar(ui, p, H, tabs_width.max(0.0));
 
             let height = ui.max_rect().bottom();
             // an open menu may reach into the caption, which must not drag the window then
@@ -495,7 +474,7 @@ impl Notepad {
     /// × inside the tab, a dot instead while it has unsaved changes. Icons are painted
     /// (egui's default fonts lack ✕ and ☰).
     /// Returns the area the tabs take.
-    fn tab_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: Parent, h: f32, max_width: f32) -> egui::Rect {
+    fn tab_bar(&mut self, ui: &mut egui::Ui, p: Parent, h: f32, max_width: f32) -> egui::Rect {
         use egui::{Color32, CornerRadius, Rect, Role, Sense, Stroke, WidgetInfo, pos2, vec2};
         let (mut switch_to, mut close, mut close_others, mut save_as, mut add) = (None, None, None, None, false);
         let several = self.docs.len() > 1;
@@ -598,9 +577,9 @@ impl Notepad {
                 });
             });
         if let Some(i) = close {
-            self.close_tab(i, ctx, p);
+            self.close_tab(i, p);
         } else if let Some(i) = close_others {
-            self.close_other_tabs(i, ctx, p);
+            self.close_other_tabs(i, p);
         } else if let Some(i) = save_as {
             self.active = i; // the Save As dialog is for this tab
             self.save(true, p);
@@ -652,24 +631,28 @@ fn reveal_in_explorer(path: &std::path::Path) {
 
 impl eframe::App for Notepad {
     /// Called by eframe on exit and every `auto_save_interval`.
+    /// Only compares on the UI thread; serializing and writing run on the writer thread.
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        let s = session::to_string(&self.session());
-        if s == self.last_session {
+        let s = self.session();
+        if self.last_session.as_ref() == Some(&s) {
             return;
         }
-        match session::store(&s) {
-            Ok(()) => self.last_session = s,
-            // once per run: repeating this every few seconds would make Notepad unusable
-            Err(e) if !self.session_error_shown => {
-                self.session_error_shown = true;
-                error(None, format!("Could not save the session (open tabs and unsaved changes): {e}"));
-            }
-            Err(_) => {}
+        let writer = self.session_writer.get_or_insert_with(|| {
+            session::Writer::start(|e| error(None, format!("Could not save the session (open tabs and unsaved changes): {e}")))
+        });
+        writer.write(s.clone());
+        self.last_session = Some(s);
+    }
+
+    /// After the last `save`: the session must be on disk before the process ends.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(w) = &mut self.session_writer {
+            w.finish();
         }
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(5) // cheap: unchanged sessions are not written
+        SESSION_INTERVAL
     }
 
     /// eframe only keeps the window position; egui's memory would include every tab's
@@ -681,6 +664,8 @@ impl eframe::App for Notepad {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let p = Some(&*frame);
+        // eframe saves the session (auto_save_interval) only in a frame, and an idle window has none
+        ctx.request_repaint_after(SESSION_INTERVAL);
 
         if let Some(s) = self.restore.take() {
             self.restore_session(s, p);
@@ -757,11 +742,11 @@ impl eframe::App for Notepad {
         if n || t { self.new_tab(); }
         if o { self.open(p); }
         if s { self.save(false, p); }
-        if w { self.close_tab(self.active, &ctx, p); }
+        if w { self.close_tab(self.active, p); }
         if next_tab { self.next_tab(1); }
         if prev_tab { self.next_tab(-1); }
         if f || h { (self.find_open, self.find_focus) = (true, true); }
-        if f3 { self.find_next(&ctx); }
+        if f3 { self.find_next(); }
         if g { self.goto = Some(String::new()); }
         if esc && self.goto.is_some() {
             self.goto = None;
@@ -818,8 +803,8 @@ impl eframe::App for Notepad {
                     ui.label("Replace:");
                     ui.text_edit_singleline(&mut self.replacement);
                     if ui.checkbox(&mut self.match_case, "Match case").changed() { self.not_found = false; }
-                    if ui.button("Find Next").clicked() || enter { self.find_next(&ctx); }
-                    if ui.button("Replace").clicked() { self.replace(&ctx); }
+                    if ui.button("Find Next").clicked() || enter { self.find_next(); }
+                    if ui.button("Replace").clicked() { self.replace(); }
                     if ui.button("Replace All").clicked() { self.replace_all(); }
                     if self.not_found { ui.colored_label(ui.visuals().warn_fg_color, "Not found"); }
                     // × (U+00D7): egui's default fonts have no ✕
@@ -848,7 +833,7 @@ impl eframe::App for Notepad {
                 self.focused_doc = None;
             }
             if let Some(line) = line {
-                self.go_to_line(&ctx, line);
+                self.go_to_line(line);
             }
         }
 
@@ -856,11 +841,8 @@ impl eframe::App for Notepad {
 
         if !self.hide_status_bar {
             egui::Panel::bottom("status").resizable(false).show_separator_line(false).frame(egui::Frame::side_top_panel(ui.style()).fill(strip)).show(ui, |ui| {
-                let cursor = egui::TextEdit::load_state(&ctx, self.doc().editor_id())
-                    .and_then(|s| s.cursor.char_range())
-                    .map_or(0, |r| r.primary.index.into());
                 let d = self.doc();
-                let (ln, col) = line_col(&d.text, cursor);
+                let (ln, col) = d.ed.line_col();
                 let (zoom_text, enc_text) = (format!("{:.0}%", self.zoom * 100.0), d.enc.name());
                 let eol_text = if d.crlf { "CRLF" } else { "LF" };
                 // Text that opens a dropdown: no frame, gray, brighter on hover, like the ☰ button.
@@ -908,191 +890,63 @@ impl eframe::App for Notepad {
         }
 
         let editor_id = self.doc().editor_id();
-
-        // New document in this tab: fresh undo history (sized so large files don't keep
-        // ~100 full copies of the text)
-        let reset = std::mem::take(&mut self.doc_mut().reset_editor);
-        if reset {
-            let max_undos = (UNDO_BUDGET_BYTES / self.doc().text.len().max(1)).clamp(2, 100);
-            let mut state = egui::text_edit::TextEditState::default();
-            // cursor at the start, like Windows Notepad (egui would put it at the end)
-            state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(0))));
-            state.set_undoer(egui::util::undoer::Undoer::with_settings(egui::util::undoer::Settings {
-                max_undos,
-                ..Default::default()
-            }));
-            state.store(&ctx, editor_id);
-        }
         // New or switched tab: ready to type right away, like Windows Notepad
         if self.focused_doc != Some(self.doc().id) {
             self.focused_doc = Some(self.doc().id);
             ctx.memory_mut(|m| m.request_focus(editor_id));
         }
 
-        // While the editor is not focused (e.g. typing in the find bar), egui hides the
-        // selection, so we paint the selected range (the current match) ourselves.
-        let highlight = (!ctx.memory(|m| m.has_focus(editor_id)))
-            .then(|| self.selection(&ctx))
-            .flatten()
-            .filter(|(a, b)| a != b)
-            .map(|(a, b)| (char_to_byte(&self.doc().text, a), char_to_byte(&self.doc().text, b)));
-
-        let (zoom, no_wrap) = (self.zoom, self.no_wrap);
-        let right_click_sel = &mut self.right_click_sel;
-        let editor_sel = &mut self.editor_sel;
+        let mut font = egui::TextStyle::Monospace.resolve(ui.style());
+        font.size *= self.zoom;
+        let no_wrap = self.no_wrap;
         let d = &mut self.docs[self.active];
         egui::CentralPanel::default().show(ui, |ui| {
-            // per tab, so every tab keeps its own scroll position
-            let scroll = if no_wrap { egui::ScrollArea::both() } else { egui::ScrollArea::vertical() };
-            let mut scroll = scroll.id_salt(("scroll", d.id));
-            if reset {
-                scroll = scroll.scroll_offset(egui::Vec2::ZERO);
+            let out = d.ed.show(ui, editor_id, &font, !no_wrap);
+            if out.changed {
+                d.dirty = true;
             }
-            scroll.show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    let mut font = egui::TextStyle::Monospace.resolve(ui.style());
-                    font.size *= zoom;
-                    let color = ui.visuals().weak_text_color();
-                    let lines = d.text.matches('\n').count() + 1;
-                    let w = ui.painter().layout_no_wrap(lines.to_string(), font.clone(), color).size().x;
-                    let (gutter, _) = ui.allocate_exact_size(egui::vec2(w + 8.0, 0.0), egui::Sense::hover());
 
-                    // Own layouter: zoomed font, optional wrapping, find highlight.
-                    let editor_font = font.clone();
-                    let mut layouter = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                        let text = buf.as_str();
-                        let fmt = egui::TextFormat::simple(editor_font.clone(), ui.visuals().text_color());
-                        let mut job = egui::text::LayoutJob::default();
-                        job.wrap.max_width = if no_wrap { f32::INFINITY } else { wrap_width };
-                        match highlight {
-                            Some((a, b)) if b <= text.len() && text.is_char_boundary(a) && text.is_char_boundary(b) => {
-                                let marked = egui::TextFormat { background: ui.visuals().selection.bg_fill, ..fmt.clone() };
-                                job.append(&text[..a], 0.0, fmt.clone());
-                                job.append(&text[a..b], 0.0, marked);
-                                job.append(&text[b..], 0.0, fmt);
-                            }
-                            _ => job.append(text, 0.0, fmt),
-                        }
-                        ui.ctx().fonts_mut(|f| f.layout_job(job))
-                    };
-
-                    let before = egui::TextEdit::load_state(ui.ctx(), editor_id).and_then(|s| s.cursor.char_range());
-                    let out = egui::TextEdit::multiline(&mut d.text)
-                        .id(editor_id)
-                        .layouter(&mut layouter)
-                        .frame(egui::Frame::NONE)
-                        .desired_width(f32::INFINITY)
-                        .min_size(ui.available_size())
-                        .show(ui);
-                    if out.response.changed() { d.dirty = true; }
-
-                    // egui moves the cursor on any mouse button. Like Windows, a right-click inside the
-                    // selection keeps it (restored while the button is down); elsewhere it moves the cursor.
-                    let (pressed, down) = ui.input(|i| {
-                        let b = egui::PointerButton::Secondary;
-                        (i.pointer.button_pressed(b), i.pointer.button_down(b) || i.pointer.button_released(b))
-                    });
-                    if pressed {
-                        *right_click_sel = before.filter(|old| {
-                            let (a, b) = (old.primary.index.min(old.secondary.index), old.primary.index.max(old.secondary.index));
-                            a != b && out.cursor_range.is_some_and(|new| (a..=b).contains(&new.primary.index))
-                        });
-                    } else if !down {
-                        *right_click_sel = None;
-                    }
-                    let mut cursor_range = out.cursor_range;
-                    if let Some(sel) = *right_click_sel
-                        && out.cursor_range != Some(sel)
-                    {
-                        let mut state = out.state.clone();
-                        state.cursor.set_char_range(Some(sel));
-                        state.store(ui.ctx(), editor_id);
-                        cursor_range = Some(sel);
-                        ui.ctx().request_repaint(); // replace this frame's collapsed cursor right away
-                    }
-
-                    if ui.memory(|m| m.has_focus(editor_id)) {
-                        *editor_sel = cursor_range;
-                    }
-
-                    // Right-click menu. egui-winit turns these commands into the same Cut/Copy/Paste
-                    // events as the keyboard shortcuts (next frame, to the focused editor; undo works).
-                    // Each item first puts the selection back and focuses the editor (see `editor_sel`).
-                    let has_sel = editor_sel.is_some_and(|r| r.primary != r.secondary);
-                    let refocus = |state: &mut egui::text_edit::TextEditState| {
-                        state.cursor.set_char_range(*editor_sel);
-                        ctx.memory_mut(|m| m.request_focus(editor_id));
-                    };
-                    out.response.context_menu(|ui| {
-                        menu_padding(ui);
-                        use egui::ViewportCommand as V;
-                        for (label, redo) in [("Undo (Ctrl+Z)", false), ("Redo (Ctrl+Y)", true)] {
-                            if !ui.button(label).clicked() {
-                                continue;
-                            }
-                            let mut state = out.state.clone();
-                            refocus(&mut state);
-                            // ponytail: clones the undo history (up to UNDO_BUDGET_BYTES) once per click
-                            let mut undoer = state.undoer();
-                            let cur = (state.cursor.char_range().unwrap_or_default(), d.text.clone());
-                            let step = if redo { undoer.redo(&cur) } else { undoer.undo(&cur) };
-                            if let Some((range, text)) = step {
-                                (d.text, d.dirty) = (text.clone(), true);
-                                state.cursor.set_char_range(Some(*range));
-                            }
-                            state.set_undoer(undoer);
-                            state.store(&ctx, editor_id);
-                        }
-                        ui.separator();
-                        let items = [("Cut (Ctrl+X)", V::RequestCut, has_sel), ("Copy (Ctrl+C)", V::RequestCopy, has_sel), ("Paste (Ctrl+V)", V::RequestPaste, true)];
-                        for (label, cmd, enabled) in items {
-                            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                                let mut state = out.state.clone();
-                                refocus(&mut state);
-                                state.store(&ctx, editor_id);
-                                ctx.send_viewport_cmd(cmd);
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Select All (Ctrl+A)").clicked() {
-                            let mut state = out.state.clone();
-                            let all = CCursorRange::two(CCursor::new(0), CCursor::new(d.text.chars().count()));
-                            state.cursor.set_char_range(Some(all));
-                            state.store(&ctx, editor_id);
-                            ctx.memory_mut(|m| m.request_focus(editor_id));
-                        }
-                    });
-
-                    // Line numbers: one per logical line, at the first wrapped row of that line.
-                    // Only rows inside the visible area are painted (large files).
-                    let clip = ui.clip_rect();
-                    let mut line = 1;
-                    let mut starts_line = true;
-                    for row in &out.galley.rows {
-                        let y = out.galley_pos.y + row.pos.y;
-                        if y > clip.bottom() {
-                            break;
-                        }
-                        if starts_line {
-                            if y + row.rect().height() >= clip.top() {
-                                ui.painter().text(egui::pos2(gutter.right() - 6.0, y), egui::Align2::RIGHT_TOP, line, font.clone(), color);
-                            }
-                            line += 1;
-                        }
-                        starts_line = row.ends_with_newline;
-                    }
-
-                    if let Some(i) = d.scroll_to.take() {
-                        let r = out.galley.pos_from_cursor(CCursor::new(i)).translate(out.galley_pos.to_vec2());
-                        ui.scroll_to_rect(r, Some(egui::Align::Center));
-                    }
-                });
+            // Right-click menu. Paste goes through egui-winit, which reads the clipboard and
+            // hands the text to the focused editor as a Paste event in the next frame.
+            let has_sel = !d.ed.selection().is_empty();
+            out.response.context_menu(|ui| {
+                menu_padding(ui);
+                let mut used = false;
+                if ui.add_enabled(d.ed.can_undo(), egui::Button::new("Undo (Ctrl+Z)")).clicked() {
+                    (d.dirty, used) = (d.ed.undo() || d.dirty, true);
+                }
+                if ui.add_enabled(d.ed.can_redo(), egui::Button::new("Redo (Ctrl+Y)")).clicked() {
+                    (d.dirty, used) = (d.ed.redo() || d.dirty, true);
+                }
+                ui.separator();
+                if ui.add_enabled(has_sel, egui::Button::new("Cut (Ctrl+X)")).clicked() {
+                    ui.ctx().copy_text(d.ed.selected_text().to_owned());
+                    d.ed.delete_selection();
+                    (d.dirty, used) = (true, true);
+                }
+                if ui.add_enabled(has_sel, egui::Button::new("Copy (Ctrl+C)")).clicked() {
+                    ui.ctx().copy_text(d.ed.selected_text().to_owned());
+                    used = true;
+                }
+                if ui.button("Paste (Ctrl+V)").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    used = true;
+                }
+                ui.separator();
+                if ui.button("Select All (Ctrl+A)").clicked() {
+                    d.ed.select_all();
+                    used = true;
+                }
+                if used {
+                    // the click on the menu took the focus
+                    ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                }
             });
         });
 
         // An Untitled tab emptied again has nothing to save
         for d in &mut self.docs {
-            if d.path.is_none() && d.text.is_empty() {
+            if d.path.is_none() && d.ed.text().is_empty() {
                 d.dirty = false;
             }
         }
@@ -1112,19 +966,18 @@ mod tests {
 
     #[test]
     fn closing_tabs_keeps_a_sensible_active_tab() {
-        let ctx = egui::Context::default();
         let mut app = Notepad::new(vec![], None, None, None);
         app.new_tab();
         app.new_tab(); // ids 0, 1, 2; active = 2
         let ids = |a: &Notepad| a.docs.iter().map(|d| d.id).collect::<Vec<_>>();
 
-        app.close_tab(0, &ctx, None); // closing a tab left of the active one
+        app.close_tab(0, None); // closing a tab left of the active one
         assert_eq!((ids(&app), app.doc().id), (vec![1, 2], 2));
 
-        app.close_tab(app.active, &ctx, None); // closing the active, last tab
+        app.close_tab(app.active, None); // closing the active, last tab
         assert_eq!((ids(&app), app.doc().id), (vec![1], 1));
 
-        app.close_tab(0, &ctx, None); // closing the only tab leaves a fresh empty one
+        app.close_tab(0, None); // closing the only tab leaves a fresh empty one
         assert_eq!(app.docs.len(), 1);
         assert!(app.doc().is_blank() && app.doc().id != 1);
 
@@ -1140,11 +993,11 @@ mod tests {
     fn session_keeps_unsaved_text() {
         let mut app = Notepad::new(vec![], None, None, None); // tab 0: blank, not kept
         app.new_tab(); // Untitled with text
-        app.doc_mut().text = "draft".into();
+        app.doc_mut().ed = Editor::new("draft".into());
         app.doc_mut().dirty = true;
         app.new_tab(); // changed file
         let d = app.doc_mut();
-        (d.path, d.text, d.dirty) = (Some("C:\\x\\changed.txt".into()), "new".into(), true);
+        (d.path, d.ed, d.dirty) = (Some("C:\\x\\changed.txt".into()), Editor::new("new".into()), true);
         app.new_tab(); // unchanged file: path only (this one no longer exists)
         app.doc_mut().path = Some("C:\\does-not-exist\\clean.txt".into());
         (app.active, app.zoom) = (2, 1.5);
@@ -1156,50 +1009,8 @@ mod tests {
 
         let mut restored = Notepad::new(vec![], None, None, None);
         restored.restore_session(s, None);
-        let tabs: Vec<_> = restored.docs.iter().map(|d| (d.text.as_str(), d.dirty, d.path.is_some())).collect();
+        let tabs: Vec<_> = restored.docs.iter().map(|d| (d.ed.text(), d.dirty, d.path.is_some())).collect();
         assert_eq!(tabs, [("draft", true, false), ("new", true, true)]); // missing file skipped
         assert_eq!((restored.active, restored.zoom), (1, 1.5));
-    }
-
-    /// The context menu's Copy relies on this: after a click outside the editor (the menu
-    /// item) egui has collapsed the selection, so it is put back before the Copy event arrives.
-    #[test]
-    fn copy_after_click_elsewhere_needs_the_selection_restored() {
-        let ctx = egui::Context::default();
-        let id = egui::Id::unique("test-editor");
-        let mut text = String::from("hello world");
-        let hello = CCursorRange::two(CCursor::new(0), CCursor::new(5));
-        // one frame; `restore`: put the selection back and focus the editor (the menu item's job)
-        let frame = |text: &mut String, events: Vec<egui::Event>, restore: bool| {
-            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let out = egui::TextEdit::multiline(text).id(id).show(ui);
-                    if restore {
-                        let mut state = out.state;
-                        state.cursor.set_char_range(Some(hello));
-                        state.store(ui.ctx(), id);
-                        ui.memory_mut(|m| m.request_focus(id));
-                    }
-                });
-            });
-            out.textures_delta.clear();
-            out.platform_output.commands
-        };
-        frame(&mut text, vec![], false);
-        ctx.memory_mut(|m| m.request_focus(id));
-        frame(&mut text, vec![], true);
-
-        // click outside the editor, as on a menu item
-        let at = egui::pos2(790.0, 590.0);
-        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        frame(&mut text, vec![egui::Event::PointerMoved(at), button(true)], false);
-        frame(&mut text, vec![button(false)], false);
-        let collapsed = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
-        assert_eq!(collapsed.primary, collapsed.secondary, "egui collapses the selection (else this workaround is moot)");
-
-        frame(&mut text, vec![], true);
-        let commands = frame(&mut text, vec![egui::Event::Copy], false);
-        assert!(commands.contains(&egui::OutputCommand::CopyText("hello".into())), "{commands:?}");
     }
 }

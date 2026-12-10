@@ -4,6 +4,7 @@ mod alt_tap;
 mod app;
 mod dialogs;
 mod doc;
+mod editor;
 mod encoding;
 mod files;
 mod instance;
