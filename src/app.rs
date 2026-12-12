@@ -40,7 +40,7 @@ pub struct Notepad {
     /// File lists handed over by later starts of Notepad (single instance).
     incoming: Option<Receiver<Vec<PathBuf>>>,
     /// Last session handed to the writer, to skip writing an unchanged one.
-    last_session: Option<Session>,
+    last_session: Option<SessionKey>,
     session_writer: Option<session::Writer>,
     updater: Option<Updater>,
     /// Window had focus last frame; regaining it checks for files changed by other programs.
@@ -55,6 +55,9 @@ pub struct Notepad {
 }
 
 const MAX_RECENT: usize = 10;
+
+/// The session without its texts, and each tab's (id, text version, dirty).
+type SessionKey = (Session, Vec<(u64, u64, bool)>);
 
 /// How often the session is saved; cheap: an unchanged one is not written.
 const SESSION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -84,8 +87,13 @@ impl Notepad {
         }
     }
 
-    /// Tabs to keep: changed and Untitled tabs with their text, unchanged files by path only.
-    fn session(&self) -> Session {
+    /// What `session` depends on, cheap to compare: the texts by their versions.
+    fn session_key(&self) -> SessionKey {
+        (self.session(false), self.docs.iter().map(|d| (d.id, d.ed.version(), d.dirty)).collect())
+    }
+
+    /// Tabs to keep: changed and Untitled tabs with their text (if `texts`), unchanged files by path only.
+    fn session(&self, texts: bool) -> Session {
         let keep = |d: &&Doc| !d.is_blank();
         Session {
             tabs: self
@@ -96,7 +104,7 @@ impl Notepad {
                     path: d.path.clone(),
                     enc: d.enc,
                     crlf: d.crlf,
-                    text: (d.dirty || d.path.is_none()).then(|| d.ed.text().to_owned()),
+                    text: (texts && (d.dirty || d.path.is_none())).then(|| d.ed.text().to_owned()),
                 })
                 .collect(),
             active: self.docs[..self.active].iter().filter(keep).count(),
@@ -633,15 +641,16 @@ impl eframe::App for Notepad {
     /// Called by eframe on exit and every `auto_save_interval`.
     /// Only compares on the UI thread; serializing and writing run on the writer thread.
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        let s = self.session();
-        if self.last_session.as_ref() == Some(&s) {
+        let key = self.session_key();
+        if self.last_session.as_ref() == Some(&key) {
             return;
         }
+        let s = self.session(true);
         let writer = self.session_writer.get_or_insert_with(|| {
             session::Writer::start(|e| error(None, format!("Could not save the session (open tabs and unsaved changes): {e}")))
         });
-        writer.write(s.clone());
-        self.last_session = Some(s);
+        writer.write(s);
+        self.last_session = Some(key);
     }
 
     /// After the last `save`: the session must be on disk before the process ends.
@@ -1002,7 +1011,7 @@ mod tests {
         app.doc_mut().path = Some("C:\\does-not-exist\\clean.txt".into());
         (app.active, app.zoom) = (2, 1.5);
 
-        let s = app.session();
+        let s = app.session(true);
         let texts: Vec<_> = s.tabs.iter().map(|t| t.text.as_deref()).collect();
         assert_eq!(texts, [Some("draft"), Some("new"), None]);
         assert_eq!(s.active, 1); // index among the kept tabs

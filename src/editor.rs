@@ -34,6 +34,8 @@ pub struct Editor {
     merge: Option<Merge>,
     /// Scroll the cursor into view on the next frame.
     reveal: bool,
+    /// Counts changes to the text, so callers can notice one without comparing the text.
+    version: u64,
     layout: Layout,
 }
 
@@ -80,12 +82,17 @@ impl Editor {
             redo: Vec::new(),
             merge: None,
             reveal: false,
+            version: 0,
             layout: Layout::default(),
         }
     }
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Ordered byte range of the selection.
@@ -197,6 +204,7 @@ impl Editor {
         let (first, last) = (self.line_of(r.start), self.line_of(r.end));
         let delta = new.len() as isize - r.len() as isize;
         self.text.replace_range(r.clone(), new);
+        self.version += 1;
         let added = new.matches('\n').count();
         self.lines.splice(first + 1..last + 1, new.match_indices('\n').map(|(i, _)| r.start + i + 1));
         for s in &mut self.lines[first + 1 + added..] {
@@ -310,12 +318,22 @@ impl Editor {
     fn rows_of(&mut self, l: usize, ctx: &egui::Context) -> Vec<Range<usize>> {
         let r = self.line_range(l);
         let Some(w) = self.layout.wrap_width else { return vec![r] };
+        if let Some((cached, rows)) = &self.layout.long_rows
+            && *cached == l
+        {
+            return rows.clone();
+        }
         let line = &self.text[r.clone()];
         let widths = &mut self.layout.widths;
         let mut starts = vec![0];
         starts.extend(wrap_breaks(line, w, |c| widths.of(c, ctx)));
         let mut rows: Vec<Range<usize>> = starts.windows(2).map(|s| r.start + s[0]..r.start + s[1]).collect();
         rows.push(r.start + starts[starts.len() - 1]..r.end);
+        // wrapping a long line costs O(line) and happens several times a frame
+        // ponytail: one cached line; two long lines on screen take turns, cache more if that matters
+        if r.len() > LONG_ROW_BYTES {
+            self.layout.long_rows = Some((l, rows.clone()));
+        }
         rows
     }
 
@@ -698,11 +716,14 @@ struct Layout {
     first_row: Vec<u32>,
     max_width: f32,
     stale: bool,
+    /// Wrapped rows of the last long line laid out: (line, rows).
+    long_rows: Option<(usize, Vec<Range<usize>>)>,
     widths: Widths,
 }
 
 impl Layout {
     fn lines_replaced(&mut self, first: usize, removed: usize, added: usize) {
+        self.long_rows = None;
         if self.key.is_some() {
             self.size.splice(first..first + removed, std::iter::repeat_n(UNKNOWN, added));
             self.stale = true;
@@ -722,6 +743,7 @@ impl Layout {
         if self.key != key || self.size.len() != lines.len() {
             (self.key, self.wrap_width) = (key, wrap_width);
             self.size = vec![UNKNOWN; lines.len()];
+            self.long_rows = None;
             self.stale = true;
         }
         if !self.stale {

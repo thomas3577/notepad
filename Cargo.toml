@@ -1,6 +1,6 @@
 [package]
 name = "notepad"
-version = "0.9.12"
+version = "0.9.13"
 edition = "2024"
 description = "A simple notepad for Windows"
 license = "MIT"
