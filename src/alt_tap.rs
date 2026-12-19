@@ -18,17 +18,20 @@ impl AltTap {
         match e {
             Event::ModifiersChanged(m) => {
                 let tap = !m.alt && self.held && self.alone;
-                if m.alt && !self.held {
-                    self.alone = true;
-                }
                 if m.ctrl || m.shift || m.command {
                     self.alone = false; // AltGr arrives as Ctrl+Alt
                 }
                 self.held = m.alt;
                 tap
             }
-            // egui reports the Alt key itself as a key event; that's not "another key"
-            Event::Key { key: Key::AltLeft | Key::AltRight, .. } => false,
+            // Only a real Alt press starts a tap: Alt still held from Alt+Tab into this window
+            // shows up as ModifiersChanged alone (egui-winit drops winit's synthetic presses).
+            Event::Key { key: Key::AltLeft | Key::AltRight, pressed, repeat, modifiers, .. } => {
+                if *pressed && !*repeat && !modifiers.ctrl && !modifiers.shift && !modifiers.command {
+                    self.alone = true;
+                }
+                false
+            }
             Event::Key { pressed: true, .. }
             | Event::Text(_)
             | Event::PointerButton { pressed: true, .. }
@@ -62,6 +65,8 @@ mod tests {
         // Alt+F4 / Alt+Tab (focus lost) / AltGr+Q
         assert_eq!(taps(&[alt.clone(), key(Key::F4, true), none.clone()]), 0);
         assert_eq!(taps(&[alt.clone(), Event::WindowFocused(false), none.clone()]), 0);
-        assert_eq!(taps(&[Event::ModifiersChanged(Modifiers::CTRL | Modifiers::ALT), Event::Text("@".into()), none]), 0);
+        assert_eq!(taps(&[Event::ModifiersChanged(Modifiers::CTRL | Modifiers::ALT), Event::Text("@".into()), none.clone()]), 0);
+        // Alt+Tab back into the window: Alt is already held, released here
+        assert_eq!(taps(&[Event::WindowFocused(true), alt, none, key(Key::AltLeft, false)]), 0);
     }
 }
